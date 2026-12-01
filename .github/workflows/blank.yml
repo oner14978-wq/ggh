@@ -197,6 +197,30 @@ jobs:
           $bat | Out-File -FilePath 'C:\Users\Public\Desktop\Abrir Blender.bat' -Encoding ascii
           Write-Host 'Mesa instalado. Use o atalho "Abrir Blender" na área de trabalho.'
 
+      - name: Instalar Blender e injetar Mesa (OpenGL)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Write-Host 'Arquivos do Mesa disponíveis:'
+          Get-ChildItem 'C:\Mesa\x64' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Name }
+
+          choco install blender -y --no-progress
+          $bl = Get-ChildItem 'C:\Program Files\Blender Foundation' -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like 'Blender*' } | Select-Object -First 1
+          if (-not $bl) { Write-Error 'Blender não foi instalado.'; exit 1 }
+          Write-Host "Blender em: $($bl.FullName)"
+
+          foreach ($f in 'opengl32.dll','libgallium_wgl.dll','libglapi.dll') {
+            $src = "C:\Mesa\x64\$f"
+            if (Test-Path $src) {
+              Copy-Item $src $bl.FullName -Force
+              Write-Host "Copiado: $f"
+            } else {
+              Write-Host "Não existe no pacote: $f"
+            }
+          }
+          Write-Host 'Blender pronto com OpenGL por software. Abra pelo atalho do Blender normalmente.'
+
       - name: Mostrar acesso
         shell: pwsh
         run: |
