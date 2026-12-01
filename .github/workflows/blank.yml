@@ -6,10 +6,10 @@ on:
       runner:
         description: "Tipo de runner"
         type: choice
-        default: windows-arm
+        default: windows-2025
         options:
-          - windows-11-arm
           - windows-2025
+          - windows-11-arm
           - windows-2022
           - windows-latest
       minutos:
@@ -160,6 +160,42 @@ jobs:
           Start-Sleep -Seconds 2
           reg unload HKU\DefaultUser | Out-Null
           Write-Host 'Visual Windows 10 com cor preta aplicado (aparece no primeiro login do Rafael).'
+
+      - name: OpenGL por software (Mesa) para o Blender
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest'
+          $asset = $rel.assets | Where-Object { $_.name -like '*release-msvc.7z' } | Select-Object -First 1
+          if (-not $asset) { Write-Error 'Pacote do Mesa não encontrado.'; exit 1 }
+          $arq = Join-Path $env:TEMP 'mesa.7z'
+          Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $arq
+          & 'C:\Program Files\7-Zip\7z.exe' x $arq "-oC:\Mesa" -y | Out-Null
+
+          # Variáveis para todo o sistema (valem no login do Rafael)
+          setx /M GALLIUM_DRIVER llvmpipe | Out-Null
+          setx /M MESA_GL_VERSION_OVERRIDE 4.5 | Out-Null
+          setx /M MESA_GLSL_VERSION_OVERRIDE 450 | Out-Null
+
+          # Atalho que injeta o Mesa na pasta do Blender e abre
+          $bat = @'
+          @echo off
+          set "BL="
+          for /d %%D in ("C:\Program Files\Blender Foundation\Blender*") do set "BL=%%D"
+          if not defined BL (
+            echo Blender nao encontrado em Program Files. Instale primeiro.
+            pause
+            exit /b 1
+          )
+          for %%F in (opengl32.dll libgallium_wgl.dll libglapi.dll) do (
+            if exist "C:\Mesa\x64\%%F" copy /Y "C:\Mesa\x64\%%F" "%BL%\" >nul
+          )
+          set GALLIUM_DRIVER=llvmpipe
+          set MESA_GL_VERSION_OVERRIDE=4.5
+          set MESA_GLSL_VERSION_OVERRIDE=450
+          start "" "%BL%\blender.exe"
+          '@
+          $bat | Out-File -FilePath 'C:\Users\Public\Desktop\Abrir Blender.bat' -Encoding ascii
+          Write-Host 'Mesa instalado. Use o atalho "Abrir Blender" na área de trabalho.'
 
       - name: Mostrar acesso
         shell: pwsh
