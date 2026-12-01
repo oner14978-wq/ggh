@@ -1,264 +1,74 @@
-name: Windows Remoto no GitHub (Tailscale + RDP)
+<powershell>
+# ============================================================
+# PC remoto com GPU na AWS (EC2 g4dn, Windows Server)
+# Cole este script em: Launch instance > Advanced details > User data
+# ============================================================
+$ErrorActionPreference = 'Continue'
+$log = 'C:\setup-log.txt'
+Start-Transcript -Path $log -Append
 
-on:
-  workflow_dispatch:
-    inputs:
-      runner:
-        description: "Tipo de runner"
-        type: choice
-        default: windows-2025
-        options:
-          - windows-2025
-          - windows-11-arm
-          - windows-2022
-          - windows-latest
-      minutos:
-        description: "Minutos ligado (máx. 340)"
-        type: string
-        default: "300"
-      nome_pc:
-        description: "Nome na rede Tailscale"
-        type: string
-        default: pc-github
+# ---- EDITE AQUI ----
+$TS_KEY  = 'tskey-COLE-SUA-CHAVE-AQUI'
+$NOME_PC = 'pc-gpu'
+$USUARIO = 'Rafael'
+$SENHA   = 'TroqueEstaSenha#2026'
+# --------------------
 
-permissions:
-  contents: read
+# 1) Usuário + RDP
+$sec = ConvertTo-SecureString $SENHA -AsPlainText -Force
+if (Get-LocalUser -Name $USUARIO -ErrorAction SilentlyContinue) {
+  Set-LocalUser -Name $USUARIO -Password $sec
+} else {
+  New-LocalUser -Name $USUARIO -Password $sec -FullName $USUARIO -PasswordNeverExpires -AccountNeverExpires | Out-Null
+}
+Add-LocalGroupMember -Group 'Administrators' -Member $USUARIO -ErrorAction SilentlyContinue
+Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $USUARIO -ErrorAction SilentlyContinue
+Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+Set-Service -Name TermService -StartupType Automatic
+Start-Service -Name TermService -ErrorAction SilentlyContinue
 
-jobs:
-  pc:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 355
-    steps:
-      - name: Validar entradas
-        shell: pwsh
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          if (-not $env:TS_KEY -or -not $env:TS_KEY.StartsWith('tskey-')) {
-            Write-Error 'Secret TAILSCALE_AUTH_KEY ausente ou inválido (deve começar com tskey-).'
-            exit 1
-          }
-          $m = 0
-          if (-not [int]::TryParse('${{ inputs.minutos }}', [ref]$m) -or $m -lt 1 -or $m -gt 340) {
-            Write-Error 'minutos deve ser entre 1 e 340.'
-            exit 1
-          }
+# 2) Tailscale
+$msi = Join-Path $env:TEMP 'tailscale.msi'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
+Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+$ts = 'C:\Program Files\Tailscale\tailscale.exe'
+Set-Service -Name Tailscale -StartupType Automatic
+Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 10
+for ($i = 1; $i -le 5; $i++) {
+  & $ts up --auth-key="$TS_KEY" --hostname="$NOME_PC" --accept-routes --unattended --reset --timeout=60s
+  if ($LASTEXITCODE -eq 0) { break }
+  Start-Sleep -Seconds 10
+}
 
-      - name: Criar usuário Rafael e habilitar RDP
-        shell: pwsh
-        run: |
-          $senha = 'Gamer2026Abc'
-          "RDP_PASS=$senha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+# 3) Driver NVIDIA (precisa de IAM role com leitura do bucket ec2-windows-nvidia-drivers)
+try {
+  $dest = 'C:\nvidia'
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  $objs = Get-S3Object -BucketName ec2-windows-nvidia-drivers -KeyPrefix 'latest' -Region us-east-1
+  foreach ($o in $objs) {
+    $local = Join-Path $dest (Split-Path $o.Key -Leaf)
+    Copy-S3Object -BucketName ec2-windows-nvidia-drivers -Key $o.Key -LocalFile $local -Region us-east-1 | Out-Null
+  }
+  $drv = Get-ChildItem $dest -Filter '*.exe' | Select-Object -First 1
+  if ($drv) { Start-Process $drv.FullName -ArgumentList '/s /noreboot' -Wait }
+} catch {
+  Write-Host "Falha no driver NVIDIA: $_"
+}
 
-          $sec = ConvertTo-SecureString $senha -AsPlainText -Force
-          if (Get-LocalUser -Name 'Rafael' -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name 'Rafael' -Password $sec
-          } else {
-            New-LocalUser -Name 'Rafael' -Password $sec -FullName 'Rafael' -PasswordNeverExpires -AccountNeverExpires | Out-Null
-          }
-          Add-LocalGroupMember -Group 'Administrators' -Member 'Rafael' -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'Rafael' -ErrorAction SilentlyContinue
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
-          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
-          Set-Service -Name TermService -StartupType Automatic
-          Start-Service -Name TermService -ErrorAction SilentlyContinue
+# 4) Chocolatey + Blender (com GPU real, não precisa de Mesa)
+Set-ExecutionPolicy Bypass -Scope Process -Force
+[System.Net.ServicePointManager]::SecurityProtocol = 3072
+Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+& "$env:ProgramData\chocolatey\bin\choco.exe" install blender -y --no-progress
 
-      - name: Instalar Tailscale e conectar
-        shell: pwsh
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          echo "::add-mask::$env:TS_KEY"
-          $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-          Write-Host "Arquitetura: $arch"
-          $msi = Join-Path $env:TEMP 'tailscale.msi'
-          Invoke-WebRequest -UseBasicParsing -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-$arch.msi" -OutFile $msi
-          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
-          Write-Host "msiexec exit code: $($p.ExitCode)"
+# 5) Epic Games Launcher (para baixar o Unreal Engine 5)
+$epic = Join-Path $env:TEMP 'EpicInstaller.msi'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi' -OutFile $epic
+Start-Process msiexec.exe -ArgumentList "/i `"$epic`" /qn /norestart" -Wait
 
-          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
-          if (-not (Test-Path $ts)) { Write-Error 'Tailscale não foi instalado.'; exit 1 }
-
-          Set-Service -Name Tailscale -StartupType Automatic
-          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
-          (Get-Service Tailscale).WaitForStatus('Running', '00:00:30')
-          Start-Sleep -Seconds 10
-
-          $ok = $false
-          for ($i = 1; $i -le 5 -and -not $ok; $i++) {
-            Write-Host "Tentativa $i"
-            & $ts up --auth-key="$env:TS_KEY" --hostname='${{ inputs.nome_pc }}' --accept-routes --unattended --reset --timeout=60s 2>&1 | Write-Host
-            if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 10 }
-          }
-          & $ts status 2>&1 | Write-Host
-          if (-not $ok) { Write-Error 'tailscale up falhou (veja o log acima).'; exit 1 }
-
-      - name: IP
-        shell: pwsh
-        run: |
-          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
-          $ip = $null
-          for ($i = 1; $i -le 10 -and -not $ip; $i++) {
-            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
-            if (-not $ip) { Start-Sleep -Seconds 5 }
-          }
-          if (-not $ip) { Write-Error 'Não foi possível obter o IP do Tailscale.'; exit 1 }
-          Write-Host "IP do Tailscale: $ip"
-          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Baixar arquivos do repositório
-        uses: actions/checkout@v4
-
-      - name: Visual Windows 10 (cor preta)
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          # Foto de fundo (arquivo fundo.jpg na raiz do repositório)
-          $fotoDir = 'C:\Users\Public\Pictures'
-          New-Item -ItemType Directory -Force -Path $fotoDir | Out-Null
-          $foto = Join-Path $fotoDir 'fundo.jpg'
-          $temFoto = $false
-          $orig = Join-Path $env:GITHUB_WORKSPACE 'fundo.jpg'
-          if (Test-Path $orig) {
-            Copy-Item $orig $foto -Force
-            $temFoto = $true
-          } else {
-            Write-Host 'fundo.jpg não encontrado na raiz do repositório. Ficando só com o fundo preto.'
-          }
-
-          # Ajustes no perfil padrão (valem para o Rafael no primeiro login)
-          reg load HKU\DefaultUser "C:\Users\Default\NTUSER.DAT" | Out-Null
-          $adv = 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
-          reg add $adv /v TaskbarAl /t REG_DWORD /d 0 /f | Out-Null           # ícones à esquerda
-          reg add $adv /v ShowTaskViewButton /t REG_DWORD /d 1 /f | Out-Null  # botão de tarefas
-          reg add $adv /v TaskbarDa /t REG_DWORD /d 0 /f | Out-Null           # sem widgets
-          reg add $adv /v TaskbarMn /t REG_DWORD /d 0 /f | Out-Null           # sem chat
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Search' /v SearchboxTaskbarMode /t REG_DWORD /d 2 /f | Out-Null  # caixa de pesquisa
-          # Menu de contexto clássico (como no Windows 10)
-          reg add 'HKU\DefaultUser\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32' /ve /t REG_SZ /d "" /f | Out-Null
-          # Cor do Windows PRETA (tema escuro + destaque preto na barra e no menu)
-          $tema = 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-          reg add $tema /v AppsUseLightTheme /t REG_DWORD /d 0 /f | Out-Null
-          reg add $tema /v SystemUsesLightTheme /t REG_DWORD /d 0 /f | Out-Null
-          reg add $tema /v ColorPrevalence /t REG_DWORD /d 1 /f | Out-Null
-          reg add $tema /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\DWM' /v AccentColor /t REG_DWORD /d 4278190080 /f | Out-Null
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\DWM' /v ColorPrevalence /t REG_DWORD /d 1 /f | Out-Null
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent' /v AccentColorMenu /t REG_DWORD /d 4278190080 /f | Out-Null
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent' /v StartColorMenu /t REG_DWORD /d 4278190080 /f | Out-Null
-          # Foto de fundo da área de trabalho
-          if ($temFoto) {
-            reg add 'HKU\DefaultUser\Control Panel\Desktop' /v WallPaper /t REG_SZ /d $foto /f | Out-Null
-            reg add 'HKU\DefaultUser\Control Panel\Desktop' /v WallpaperStyle /t REG_SZ /d 10 /f | Out-Null
-            reg add 'HKU\DefaultUser\Control Panel\Desktop' /v TileWallpaper /t REG_SZ /d 0 /f | Out-Null
-          }
-          reg add 'HKU\DefaultUser\Control Panel\Colors' /v Background /t REG_SZ /d "0 0 0" /f | Out-Null
-          # Barra de tarefas no TOPO da tela (posição 01 = topo, 03 = embaixo)
-          $topo = '30000000feffffff0200000001000000' + '3e0000002e000000' + '0000000000000000' + '8007000030000000' + '6000000001000000'
-          reg add 'HKU\DefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3' /v Settings /t REG_BINARY /d $topo /f | Out-Null
-          [gc]::Collect()
-          Start-Sleep -Seconds 2
-          reg unload HKU\DefaultUser | Out-Null
-          Write-Host 'Visual Windows 10 com cor preta aplicado (aparece no primeiro login do Rafael).'
-
-      - name: OpenGL por software (Mesa) para o Blender
-        shell: pwsh
-        run: |
-          $rel = Invoke-RestMethod 'https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest'
-          $asset = $rel.assets | Where-Object { $_.name -like '*release-msvc.7z' } | Select-Object -First 1
-          if (-not $asset) { Write-Error 'Pacote do Mesa não encontrado.'; exit 1 }
-          $arq = Join-Path $env:TEMP 'mesa.7z'
-          Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $arq
-          & 'C:\Program Files\7-Zip\7z.exe' x $arq "-oC:\Mesa" -y | Out-Null
-
-          # Variáveis para todo o sistema (valem no login do Rafael)
-          setx /M GALLIUM_DRIVER llvmpipe | Out-Null
-          setx /M MESA_GL_VERSION_OVERRIDE 4.5 | Out-Null
-          setx /M MESA_GLSL_VERSION_OVERRIDE 450 | Out-Null
-
-          # Atalho que injeta o Mesa na pasta do Blender e abre
-          $bat = @'
-          @echo off
-          set "BL="
-          for /d %%D in ("C:\Program Files\Blender Foundation\Blender*") do set "BL=%%D"
-          if not defined BL (
-            echo Blender nao encontrado em Program Files. Instale primeiro.
-            pause
-            exit /b 1
-          )
-          for %%F in (opengl32.dll libgallium_wgl.dll libglapi.dll) do (
-            if exist "C:\Mesa\x64\%%F" copy /Y "C:\Mesa\x64\%%F" "%BL%\" >nul
-          )
-          set GALLIUM_DRIVER=llvmpipe
-          set MESA_GL_VERSION_OVERRIDE=4.5
-          set MESA_GLSL_VERSION_OVERRIDE=450
-          start "" "%BL%\blender.exe"
-          '@
-          $bat | Out-File -FilePath 'C:\Users\Public\Desktop\Abrir Blender.bat' -Encoding ascii
-          Write-Host 'Mesa instalado. Use o atalho "Abrir Blender" na área de trabalho.'
-
-      - name: Instalar Blender e injetar Mesa (OpenGL)
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          Write-Host 'Arquivos do Mesa disponíveis:'
-          Get-ChildItem 'C:\Mesa\x64' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Name }
-
-          choco install blender -y --no-progress
-          $bl = Get-ChildItem 'C:\Program Files\Blender Foundation' -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -like 'Blender*' } | Select-Object -First 1
-          if (-not $bl) { Write-Error 'Blender não foi instalado.'; exit 1 }
-          Write-Host "Blender em: $($bl.FullName)"
-
-          foreach ($f in 'opengl32.dll','libgallium_wgl.dll','libglapi.dll') {
-            $src = "C:\Mesa\x64\$f"
-            if (Test-Path $src) {
-              Copy-Item $src $bl.FullName -Force
-              Write-Host "Copiado: $f"
-            } else {
-              Write-Host "Não existe no pacote: $f"
-            }
-          }
-          Write-Host 'Blender pronto com OpenGL por software. Abra pelo atalho do Blender normalmente.'
-
-      - name: Mostrar acesso
-        shell: pwsh
-        run: |
-          Write-Host "=========================================="
-          Write-Host "Conta do Windows: Rafael"
-          Write-Host "Senha: $env:RDP_PASS"
-          Write-Host "Codigo de acesso (IP Tailscale): $env:TS_IP"
-          Write-Host "=========================================="
-          Write-Host "::notice title=Acesso ao PC::Conta: Rafael | Senha: $env:RDP_PASS | IP: $env:TS_IP"
-          @(
-            "## ✅ PC remoto no ar",
-            "- Conta do Windows: **Rafael**",
-            "- Senha: ``$env:RDP_PASS``",
-            "- IP Tailscale (use no Remote Desktop): ``$env:TS_IP``"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
-      - name: Manter o PC ligado
-        shell: pwsh
-        run: |
-          $total = [int]'${{ inputs.minutos }}'
-          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
-          $cronometro = [System.Diagnostics.Stopwatch]::StartNew()   # relógio próprio, não depende da hora do Windows
-          Write-Host "PC ligado por $total minutos. Não feche o workflow."
-          $ultimo = -1
-          while ($cronometro.Elapsed.TotalMinutes -lt $total) {
-            Start-Sleep -Seconds 30
-            $min = [int][math]::Floor($cronometro.Elapsed.TotalMinutes)
-            if ($min % 5 -eq 0 -and $min -ne $ultimo) {
-              $ultimo = $min
-              Write-Host "[$min/$total min] PC ligado. IP: $env:TS_IP"
-              # Se o Tailscale cair, tenta religar
-              $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
-              if (-not $ip) {
-                Write-Host 'Tailscale fora do ar, reiniciando...'
-                Restart-Service -Name Tailscale -ErrorAction SilentlyContinue
-                Start-Sleep -Seconds 10
-              }
-            }
-          }
-          Write-Host "Tempo esgotado ($total min). Encerrando."
-          
+Write-Host 'Setup concluído. Reiniciando para ativar o driver...'
+Stop-Transcript
+Restart-Computer -Force
+</powershell>
